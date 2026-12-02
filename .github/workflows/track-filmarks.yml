@@ -3,11 +3,8 @@ name: Track Filmarks
 on:
   workflow_dispatch:
   schedule:
-    # GitHub scheduled runs can be delayed or dropped. Retry at several off-peak minutes.
-    # JST: 04:40, 05:10, 05:40, 06:05, 06:15
-    - cron: '40 19 * * *'
-    - cron: '10,40 20 * * *'
-    - cron: '5,15 21 * * *'
+    # Every hour at minute 17 (JST and UTC).
+    - cron: '17 * * * *'
   push:
     branches: [main]
     paths:
@@ -18,7 +15,6 @@ on:
 permissions:
   contents: write
 
-# Prevent concurrent runs from racing to overwrite current.json.
 concurrency:
   group: filmarks-daily
   cancel-in-progress: false
@@ -27,59 +23,97 @@ jobs:
   track:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Skip duplicate scheduled update for the same JST date
-        id: freshness
-        shell: bash
-        run: |
-          node --input-type=module <<'NODE'
-          import fs from 'node:fs';
-          const today = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit'
-          }).format(new Date());
-          let previous = {};
-          try { previous = JSON.parse(fs.readFileSync('current.json', 'utf8')); } catch {}
-          const alreadyUpdated = previous.fetched_at_jst?.slice(0, 10) === today &&
-            Number.isFinite(previous.clip_count);
-          const skip = process.env.GITHUB_EVENT_NAME === 'schedule' && alreadyUpdated;
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${skip}\n`);
-          console.log(JSON.stringify({ today, previousFetch: previous.fetched_at_jst, skip }));
-          NODE
-
       - name: Set up Node.js
-        if: steps.freshness.outputs.skip != 'true'
+        id: node
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Install dependencies
-        if: steps.freshness.outputs.skip != 'true'
+        id: dependencies
         run: npm install --no-audit --no-fund
 
       - name: Install Chromium
-        if: steps.freshness.outputs.skip != 'true'
+        id: chromium
         run: npx playwright install chromium
 
       - name: Read Filmarks counters
-        if: steps.freshness.outputs.skip != 'true'
+        id: fetch
         run: npm run track
 
-      - name: Save result
-        if: steps.freshness.outputs.skip != 'true'
+      - name: Record outcome and calculate rolling 24-hour change
+        if: ${{ always() && !cancelled() }}
+        env:
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
+          NODE_OUTCOME: ${{ steps.node.outcome }}
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          CHROMIUM_OUTCOME: ${{ steps.chromium.outcome }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv, json, os
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          jst = timezone(timedelta(hours=9))
+          now = datetime.now(jst).isoformat(timespec='seconds')
+          success = os.environ.get('FETCH_OUTCOME') == 'success'
+          entry = {
+              'recorded_at_jst': now,
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'event': os.environ['GITHUB_EVENT_NAME'],
+              'status': 'success' if success else 'failure',
+              'steps': {k.lower(): os.environ.get(k) for k in
+                        ('NODE_OUTCOME', 'DEPENDENCIES_OUTCOME', 'CHROMIUM_OUTCOME', 'FETCH_OUTCOME')}
+          }
+          if success:
+              current = json.loads(Path('current.json').read_text())
+              at = datetime.fromisoformat(current['fetched_at_jst'])
+              target = at - timedelta(hours=24)
+              with open('history.csv', newline='') as f:
+                  rows = list(csv.DictReader(f))
+              samples = []
+              for row in rows:
+                  try:
+                      t = datetime.fromisoformat(row['fetched_at_jst'])
+                      if t < at:
+                          samples.append((t, int(row['clip_count'])))
+                  except (ValueError, KeyError, TypeError):
+                      continue
+              # Use the closest real sample within one hour of the target.
+              nearest = min(samples, key=lambda s: abs(s[0] - target), default=None)
+              baseline = nearest if nearest and abs(nearest[0] - target) <= timedelta(hours=1) else None
+              current.update({
+                  'clip_count_24h_baseline': baseline[1] if baseline else None,
+                  'clip_24h_baseline_at_jst': baseline[0].isoformat() if baseline else None,
+                  'clip_24h_elapsed_hours': round((at-baseline[0]).total_seconds()/3600, 3) if baseline else None,
+                  'delta_clip_24h': current['clip_count'] - baseline[1] if baseline else None
+              })
+              Path('current.json').write_text(json.dumps(current, ensure_ascii=False, indent=2)+'\n')
+              entry.update({k: current[k] for k in ('fetched_at_jst', 'clip_count', 'delta_from_previous', 'delta_clip_24h', 'clip_24h_baseline_at_jst', 'clip_24h_elapsed_hours')})
+          with open('runs.jsonl', 'a') as f:
+              f.write(json.dumps(entry, ensure_ascii=False)+'\n')
+          PY
+
+      - name: Save result and run record
+        if: ${{ always() && !cancelled() }}
         run: |
           git config user.name "filmarks-tracker"
           git config user.email "actions@users.noreply.github.com"
-          git add current.json history.csv
+          git add runs.jsonl
+          if [ "${{ steps.fetch.outcome }}" = "success" ]; then
+            git add current.json history.csv
+          fi
           if git diff --cached --quiet; then
             echo "No changes to save."
           else
-            git commit -m "Update Filmarks count"
+            git commit -m "Record hourly Filmarks attempt"
             git pull --rebase origin main
             git push
           fi
